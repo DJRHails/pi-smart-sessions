@@ -1,5 +1,5 @@
 import { complete, type Model, type Api } from "@mariozechner/pi-ai";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 
 const skillPattern = /^\/skill:(\S+)\s*([\s\S]*)/;
 // Subagent prompts arrive wrapped in <file name="...">...</file>; unwrap so the
@@ -12,7 +12,7 @@ function unwrapPrompt(text: string): string {
 }
 
 async function summarize(
-  ctx: Parameters<typeof pickCheapModel>[0],
+  ctx: ExtensionContext,
   prompt: string,
 ): Promise<string | null> {
   const cheap = await pickCheapModel(ctx);
@@ -31,10 +31,26 @@ async function summarize(
       .map((c) => c.text)
       .join("")
       .trim();
-    return summary || null;
-  } catch {
+    if (!isSaneSummary(summary)) {
+      console.warn(`smart-sessions: rejecting insane summary: ${summary.slice(0, 120)}`);
+      return null;
+    }
+    return summary;
+  } catch (e) {
+    console.warn(`smart-sessions: summarize failed: ${e instanceof Error ? e.message : String(e)}`);
     return null;
   }
+}
+
+// Reject summaries that look like assistant preamble rather than a short label.
+const ASSISTANT_PREAMBLE = /\b(I'll help|I will help|Let me|Sure,|Of course|Initial Summary|set_tab_title)\b/i;
+
+function isSaneSummary(summary: string): boolean {
+  if (!summary) return false;
+  if (summary.length > 80) return false;
+  if (summary.includes("\n")) return false;
+  if (ASSISTANT_PREAMBLE.test(summary)) return false;
+  return true;
 }
 
 const SUMMARY_PROMPT =
@@ -42,13 +58,9 @@ const SUMMARY_PROMPT =
 
 const HAIKU_MODEL_ID = "claude-haiku-4-5";
 
-async function pickCheapModel(ctx: {
-  model: Model<Api> | null | undefined;
-  modelRegistry: {
-    find: (p: string, id: string) => Model<Api> | undefined;
-    getApiKeyAndHeaders: (m: Model<Api>) => Promise<{ ok: true; apiKey?: string; headers?: Record<string, string> } | { ok: false; error: string }>;
-  };
-}): Promise<{ model: Model<Api>; apiKey?: string; headers?: Record<string, string> } | null> {
+async function pickCheapModel(
+  ctx: ExtensionContext,
+): Promise<{ model: Model<Api>; apiKey?: string; headers?: Record<string, string> } | null> {
   const haiku = ctx.modelRegistry.find("anthropic", HAIKU_MODEL_ID);
   if (haiku) {
     const auth = await ctx.modelRegistry.getApiKeyAndHeaders(haiku);
@@ -64,7 +76,18 @@ async function pickCheapModel(ctx: {
 export default function (pi: ExtensionAPI) {
   let named = false;
 
+  // Subagent sessions spawned by pi-interactive-subagents set PI_SUBAGENT_NAME.
+  // Use that directly — the parent already chose a meaningful name, and the
+  // initial `input` event in a subagent is the (often noisy) task prompt, not
+  // something we want to summarize.
+  const subagentName = process.env.PI_SUBAGENT_NAME?.trim();
+
   pi.on("session_start", () => {
+    if (subagentName) {
+      pi.setSessionName(`[subagent] ${subagentName}`);
+      named = true;
+      return;
+    }
     named = !!pi.getSessionName();
   });
 
