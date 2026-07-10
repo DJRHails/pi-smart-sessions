@@ -57,18 +57,40 @@ const SUMMARY_PROMPT =
   "Summarize the user's request in 5-10 words max. Output ONLY the summary, nothing else. No quotes, no punctuation at the end.";
 
 const HAIKU_MODEL_ID = "claude-haiku-4-5";
+const FAST_SUFFIX = "[fast]";
+
+// `complete()` is a direct pi-ai call that bypasses the provider's custom transport
+// and the `before_provider_request` hook, so a virtual `[fast]` id (which only resolves
+// through those) would reach the API verbatim and 404. Strip it — fast serving is
+// pointless for a 5-word summary anyway.
+function stripFast(model: Model<Api>): Model<Api> {
+  return model.id.endsWith(FAST_SUFFIX)
+    ? { ...model, id: model.id.slice(0, -FAST_SUFFIX.length) }
+    : model;
+}
 
 async function pickCheapModel(
   ctx: ExtensionContext,
 ): Promise<{ model: Model<Api>; apiKey?: string; headers?: Record<string, string> } | null> {
-  const haiku = ctx.modelRegistry.find("anthropic", HAIKU_MODEL_ID);
-  if (haiku) {
+  // Prefer haiku under the ACTIVE provider (e.g. a custom `anthropic-api`), then the
+  // built-in `anthropic`, so it works regardless of which Anthropic provider is configured.
+  // Hardcoding `anthropic` misses custom-provider setups and silently falls back to the
+  // (expensive, possibly `[fast]`) session model.
+  const providers = [ctx.model?.provider, "anthropic-api", "anthropic"].filter(
+    (p): p is string => !!p,
+  );
+  const seen = new Set<string>();
+  for (const provider of providers) {
+    if (seen.has(provider)) continue;
+    seen.add(provider);
+    const haiku = ctx.modelRegistry.find(provider, HAIKU_MODEL_ID);
+    if (!haiku) continue;
     const auth = await ctx.modelRegistry.getApiKeyAndHeaders(haiku);
-    if (auth.ok) return { model: haiku, apiKey: auth.apiKey, headers: auth.headers };
+    if (auth.ok) return { model: stripFast(haiku), apiKey: auth.apiKey, headers: auth.headers };
   }
   if (ctx.model) {
     const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
-    if (auth.ok) return { model: ctx.model, apiKey: auth.apiKey, headers: auth.headers };
+    if (auth.ok) return { model: stripFast(ctx.model), apiKey: auth.apiKey, headers: auth.headers };
   }
   return null;
 }
